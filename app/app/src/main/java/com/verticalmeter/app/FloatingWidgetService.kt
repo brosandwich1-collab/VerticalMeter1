@@ -1,21 +1,31 @@
 package com.verticalmeter.app
 
 import android.app.Service
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.IBinder
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.LinearLayout
-import android.widget.ProgressBar
+import android.widget.FrameLayout
 import android.widget.TextView
+import android.view.View
 
 class FloatingWidgetService : Service() {
 
     private lateinit var windowManager: WindowManager
     private var panel: LinearLayout? = null
+    private lateinit var titleView: TextView
+    private lateinit var numberView: TextView
+    private lateinit var fillView: View
+
     private val prefs by lazy {
         getSharedPreferences("VerticalMeter", MODE_PRIVATE)
     }
@@ -29,22 +39,40 @@ class FloatingWidgetService : Service() {
         flags: Int,
         startId: Int
     ): Int {
+        createNotification()
         if (panel == null) showWidget()
+        updateWidget()
         return START_STICKY
+    }
+
+    private fun createNotification() {
+        val channelId = "vertical_meter_widget"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Vertical Meter",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java)
+                .createNotificationChannel(channel)
+        }
+
+        val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, channelId)
+        } else {
+            Notification.Builder(this)
+        }
+            .setContentTitle("Vertical Meter is running")
+            .setContentText("Your floating meter is available")
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .build()
+
+        startForeground(1, notification)
     }
 
     private fun showWidget() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
-
-        val names = prefs.getStringSet("names", setOf("My Meter"))!!
-            .toList()
-        val name = names.firstOrNull() ?: "My Meter"
-        val max = prefs.getInt(key(name, "max"), 100).coerceAtLeast(1)
-        val value = prefs.getInt(key(name, "value"), 0).coerceIn(0, max)
-        val colour = prefs.getInt(
-            key(name, "colour"),
-            Color.rgb(145, 90, 230)
-        )
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -57,48 +85,51 @@ class FloatingWidgetService : Service() {
             }
         }
 
-        val title = TextView(this).apply {
-            text = name
+        titleView = TextView(this).apply {
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             maxLines = 1
         }
-        root.addView(title)
+        root.addView(titleView)
 
-        val bar = ProgressBar(
-            this,
-            null,
-            android.R.attr.progressBarStyleHorizontal
-        ).apply {
-            progress = value
-            this.max = max
-            progressDrawable.setColorFilter(
-                colour,
-                android.graphics.PorterDuff.Mode.SRC_IN
-            )
-        }
-
-        val verticalBar = android.widget.FrameLayout(this).apply {
-            val track = android.view.View(this@FloatingWidgetService).apply {
-                background = GradientDrawable().apply {
-                    setColor(Color.rgb(65, 65, 75))
-                    cornerRadius = 20f
-                }
+        val track = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(65, 65, 75))
+                cornerRadius = 20f
             }
-            addView(track, android.widget.FrameLayout.LayoutParams(12, 150))
-            addView(bar, android.widget.FrameLayout.LayoutParams(12, 150))
         }
-        root.addView(verticalBar)
 
-        val number = TextView(this).apply {
-            text = value.toString()
+        fillView = View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(145, 90, 230))
+                cornerRadius = 20f
+            }
+        }
+
+        track.addView(
+            fillView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                0,
+                Gravity.BOTTOM
+            )
+        )
+
+        root.addView(
+            track,
+            LinearLayout.LayoutParams(12, 150).apply {
+                topMargin = 12
+            }
+        )
+
+        numberView = TextView(this).apply {
             textSize = 27f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
         }
-        root.addView(number)
+        root.addView(numberView)
 
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -113,11 +144,16 @@ class FloatingWidgetService : Service() {
                 gravity = Gravity.CENTER
                 setPadding(18, 4, 18, 4)
                 setOnClickListener {
-                    val updated = (prefs.getInt(key(name, "value"), 0) + change)
-                        .coerceIn(0, max)
-                    prefs.edit().putInt(key(name, "value"), updated).apply()
-                    number.text = updated.toString()
-                    bar.progress = updated
+                    val name = currentName()
+                    val max = prefs.getInt(key(name, "max"), 100).coerceAtLeast(1)
+                    val value = prefs.getInt(key(name, "value"), 0)
+                    val updated = (value + change).coerceIn(0, max)
+
+                    prefs.edit()
+                        .putInt(key(name, "value"), updated)
+                        .apply()
+
+                    updateWidget()
                     sendBroadcast(Intent("com.verticalmeter.app.REFRESH"))
                 }
             }
@@ -127,12 +163,18 @@ class FloatingWidgetService : Service() {
         controls.addView(control("+", 1))
         root.addView(controls)
 
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            overlayType,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-            android.graphics.PixelFormat.TRANSLUCENT
+            PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = 20
@@ -141,6 +183,35 @@ class FloatingWidgetService : Service() {
 
         panel = root
         windowManager.addView(root, params)
+    }
+
+    private fun currentName(): String {
+        val names = prefs.getStringSet("names", setOf("My Meter"))
+        return names?.firstOrNull() ?: "My Meter"
+    }
+
+    private fun updateWidget() {
+        if (panel == null) return
+
+        val name = currentName()
+        val max = prefs.getInt(key(name, "max"), 100).coerceAtLeast(1)
+        val value = prefs.getInt(key(name, "value"), 0).coerceIn(0, max)
+        val colour = prefs.getInt(
+            key(name, "colour"),
+            Color.rgb(145, 90, 230)
+        )
+
+        titleView.text = name
+        numberView.text = value.toString()
+
+        fillView.background = GradientDrawable().apply {
+            setColor(colour)
+            cornerRadius = 20f
+        }
+
+        val params = fillView.layoutParams as FrameLayout.LayoutParams
+        params.height = (150f * value / max).toInt()
+        fillView.layoutParams = params
     }
 
     override fun onDestroy() {
